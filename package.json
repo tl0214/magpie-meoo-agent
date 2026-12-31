@@ -1,0 +1,44 @@
+{
+  "name": "magpie-meoo-agent",
+  "version": "0.1.0",
+  "description": "Magpie / OpenCode provider plugin: Meoo 秒悟创作 Agent via the Agent OpenAPI (projects, conversation runs, credits balance and daily login check-in).",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./server": "./index.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "opencode",
+    "opencode-plugin",
+    "provider",
+    "meoo",
+    "meoo-agent",
+    "秒悟",
+    "checkin"
+  ],
+  "license": "AGPL-3.0-only",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "magpie": {
+    "name": "Meoo 秒悟（创作 Agent）",
+    "summary": {
+      "zh": "用 Meoo Agent OpenAPI 对话：支持网页 Cookie 自动签个人 AK、设备授权、个人 API Key 三种登录；模型目录按账号实时拉取，带快速/标准/深度档位与每日签到。",
+      "en": "Meoo Agent OpenAPI provider for Magpie: cookie / device-flow / API-key sign-in, per-account model catalog with speed tiers, credits usage and daily check-in."
+    },
+    "icon": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23f97316'/%3E%3Cpath d='M14 44V20h7l11 14 11-14h7v24h-7V31L32 45 21 31v13z' fill='%23ffffff'/%3E%3C/svg%3E",
+    "maxConcurrency": 2
+  }
+}
