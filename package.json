@@ -1,6 +1,6 @@
 {
   "name": "magpie-meoo-agent",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Magpie / OpenCode provider plugin: Meoo 秒悟创作 Agent via the Agent OpenAPI (projects, conversation runs, credits balance and daily login check-in).",
   "type": "module",
   "main": "./index.mjs",

@@ -541,3 +541,99 @@ test("loader：只翻译 /chat/completions，其他路径给出可读 404", asyn
   assert.equal(json.error.code, "meoo_unsupported_route");
   assert.match(json.error.message, /chat\/completions/);
 });
+
+test("超长上下文：自动压缩到单轮上限内并正常返回（复现 74 万字符场景）", async () => {
+  const loader = await hooks.auth.loader(getAuth);
+
+  // 1) 多轮长历史（Coding Agent 常见场景）：system + 40 轮历史 + 短的最新提问
+  const history = [];
+  for (let i = 0; i < 40; i++) {
+    history.push({
+      role: i % 2 === 0 ? "user" : "assistant",
+      content: `第${i}轮历史内容：${"这是一段很长的上下文材料。".repeat(1500)}`,
+    });
+  }
+  const longHistory = [
+    { role: "system", content: "你是资深工程师，回答要简洁。\n" + "系统规则说明。".repeat(3000) },
+    ...history,
+    { role: "user", content: "最新问题：请总结上面的要点并给出下一步。" },
+  ];
+  const originalChars = longHistory.reduce((n, m) => n + String(m.content).length, 0);
+  assert.ok(originalChars > 700_000);
+
+  const res = await chat(loader, {
+    session: "sess_long_history",
+    body: { model: "auto", stream: false, messages: longHistory },
+  });
+  assert.equal(res.status, 200);
+  const json = await res.json();
+  assert.match(json.choices[0].message.content, /Mock Meoo 的回复/);
+  const run1 = mock.state.runs.at(-1);
+  const sent1 = run1.message;
+  assert.ok(Array.from(sent1).length <= 100_000, `实际发送 ${Array.from(sent1).length} 字符`);
+  assert.match(sent1, /上下文压缩说明/);
+  assert.match(sent1, /最新问题：请总结上面的要点并给出下一步。/);
+  assert.match(sent1, /系统规则/);
+
+  // 2) 单条 user 消息本身就 749,518 字符（保留开头与结尾）
+  const head = "用户超长输入的开头-SEGMENT_HEAD-";
+  const tail = "-SEGMENT_TAIL_结尾";
+  const huge = head + "甲".repeat(749_518 - head.length - tail.length) + tail;
+  assert.equal(huge.length, 749_518);
+  const res2 = await chat(loader, {
+    session: "sess_long_single",
+    body: { model: "auto", stream: false, messages: [{ role: "user", content: huge }] },
+  });
+  assert.equal(res2.status, 200);
+  const run2 = mock.state.runs.at(-1);
+  const sent2 = run2.message;
+  assert.ok(Array.from(sent2).length <= 100_000);
+  assert.match(sent2, /SEGMENT_HEAD-/);
+  assert.match(sent2, /-SEGMENT_TAIL_结尾/);
+  assert.match(sent2, /中间省略/);
+
+  // 3) 流式同样可用
+  const res3 = await chat(loader, {
+    session: "sess_long_stream",
+    body: { model: "auto", stream: true, messages: [{ role: "user", content: huge }] },
+  });
+  assert.equal(res3.status, 200);
+  const sse = await res3.text();
+  assert.match(sse, /chat\.completion\.chunk/);
+  assert.match(sse, /\[DONE\]/);
+  const run3 = mock.state.runs.at(-1);
+  assert.ok(Array.from(run3.message).length <= 100_000);
+});
+
+test("无会话头：按 system+首条 user 指纹续接，且新会话首轮不会误接", async () => {
+  const loader = await hooks.auth.loader(getAuth);
+  const sys = { role: "system", content: "你是助手，请记住指纹会话测试标记。" };
+  const u1 = { role: "user", content: "第一轮：记一个只有本会话才有的口令 ALPHA-7319" };
+
+  const r1 = await chat(loader, {
+    body: { model: "auto", stream: false, messages: [sys, u1] },
+  });
+  assert.equal(r1.status, 200);
+  const run1 = mock.state.runs.at(-1);
+  assert.equal(run1.message.includes("第一轮"), true);
+
+  const r2 = await chat(loader, {
+    body: {
+      model: "auto",
+      stream: false,
+      messages: [sys, u1, { role: "assistant", content: "收到口令" }, { role: "user", content: "第二轮：口令是什么" }],
+    },
+  });
+  assert.equal(r2.status, 200);
+  const run2 = mock.state.runs.at(-1);
+  assert.equal(run2.conversationId, run1.conversationId);
+  assert.equal(run2.message, "第二轮：口令是什么");
+
+  // 新会话首轮（首条 user 不同）→ 新 conversation
+  const r3 = await chat(loader, {
+    body: { model: "auto", stream: false, messages: [{ role: "user", content: "一个全新的问题 BETA" }] },
+  });
+  assert.equal(r3.status, 200);
+  const run3 = mock.state.runs.at(-1);
+  assert.notEqual(run3.conversationId, run1.conversationId);
+});

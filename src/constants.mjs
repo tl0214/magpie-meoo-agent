@@ -29,6 +29,12 @@ export function autoAnswerText() {
   return "请按你的最佳判断继续";
 }
 
+/** 单轮消息字符上限（可用 MEOO_MAX_MESSAGE_CHARS 调整；超长会自动压缩而不是报错）。 */
+export function maxMessageChars() {
+  const n = Number(process.env.MEOO_MAX_MESSAGE_CHARS || 0);
+  return Number.isFinite(n) && n >= 2_000 ? Math.floor(n) : 100_000;
+}
+
 // ── 控制面（cli-compat） ────────────────────────────────────────
 export const IDENTITY_PATH = "/open/v1/cli-compat/account/identity";
 export const PROJECTS_PATH = "/open/v1/cli-compat/projects";

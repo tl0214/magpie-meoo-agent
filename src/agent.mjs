@@ -10,15 +10,21 @@ import {
   runEventsPath,
   runsPath,
   autoAnswerText,
+  maxMessageChars,
   TIER_LABEL,
   SPEED_TIERS,
 } from "./constants.mjs";
 import {
   SseParser,
   autoAnswers,
+  charCount,
+  clipMiddle,
   collectImages,
+  compactMessages,
+  conversationFingerprint,
   extractText,
   flattenMessages,
+  hasConversationHistory,
   lastUserMessage,
   pickScalar,
   resolveTier,
@@ -31,7 +37,6 @@ import { frozenNotice, isProjectMissing, recoverProject } from "./projects.mjs";
 
 const MAX_CONNECTIONS = 12;
 const MAX_EVENTS = 200_000;
-const MAX_MESSAGE_CHARS = 100_000;
 
 // ── 会话续接：Magpie 的 sessionID → conversation_id（进程内） ──
 
@@ -97,13 +102,22 @@ export function prepareChatRequest(body, wireModel, continuing) {
     message = "请看附带的图片";
   }
   const length = Array.from(message).length;
-  if (length > MAX_MESSAGE_CHARS) {
-    throw new MeooError(
-      `消息超过 Meoo Agent 单轮 ${MAX_MESSAGE_CHARS} 字符上限（当前 ${length} 字符），请精简后重试`,
-      { status: 400, code: "meoo_bad_request" },
-    );
+  const limit = maxMessageChars();
+  let compacted = false;
+  let originalChars = length;
+  if (length > limit) {
+    if (continuing) {
+      // 续接会话时 Meoo 已有历史上下文，只需把本轮超长消息本身截短（保留开头与结尾）
+      message = clipMiddle(message, limit);
+    } else {
+      // 首轮完整历史超长：自动压缩（最新用户消息优先，其次系统指令与最近历史），不直接报错
+      const compact = compactMessages(messages, limit);
+      message = compact.message;
+      compacted = compact.compacted;
+      originalChars = compact.originalChars;
+    }
   }
-  return { message, attachments, model, tier };
+  return { message, attachments, model, tier, compacted, originalChars };
 }
 
 export function buildRunBody(prepared, conversationId) {
@@ -255,7 +269,12 @@ export async function startAgentRun({
   signal,
 }) {
   let projectId = initialProject;
-  let stored = store ? store.get(uid, sessionId) : null;
+  // 有些客户端不传会话头：用 system + 首条 user 的指纹做进程内会话键。
+  // 只有已经包含 assistant/tool 历史（多轮）时才按指纹续接，避免新会话首轮误接旧 conversation。
+  const messages = Array.isArray(body?.messages) ? body.messages : [];
+  const storeKey = sessionId || conversationFingerprint(messages);
+  const canContinue = Boolean(sessionId) || hasConversationHistory(messages);
+  let stored = store && storeKey && canContinue ? store.get(uid, storeKey) : null;
   if (stored && stored.projectId !== projectId) stored = null;
   let prepared = prepareChatRequest(body, wireModel, Boolean(stored));
   let idempotencyKey = `magpie_${uuid().replace(/-/g, "")}`;
@@ -288,7 +307,7 @@ export async function startAgentRun({
         if (typeof onProjectChange === "function") {
           await Promise.resolve(onProjectChange(projectId)).catch(() => {});
         }
-        if (store) store.delete(uid, sessionId);
+        if (store) store.delete(uid, storeKey);
         stored = null;
         prepared = prepareChatRequest(body, wireModel, false);
         idempotencyKey = `magpie_${uuid().replace(/-/g, "")}`;
@@ -298,7 +317,7 @@ export async function startAgentRun({
       if (error.status === 404 && stored && !recoveredConversation) {
         // conversation_id 不存在（被删 / 不属于本项目）：清掉旧会话，按完整历史新建。
         recoveredConversation = true;
-        if (store) store.delete(uid, sessionId);
+        if (store) store.delete(uid, storeKey);
         stored = null;
         prepared = prepareChatRequest(body, wireModel, false);
         continue;
@@ -340,11 +359,10 @@ export async function startAgentRun({
     conversationId &&
     conversationId.length <= 256 &&
     !/[\u0000-\u001f]/.test(conversationId) &&
-    store
+    store &&
+    storeKey
   ) {
-    store.set(uid, sessionId, { conversationId, projectId, at: Date.now() });
-  } else if (store && conversationId) {
-    // 没有 sessionID 时仍保存，下一轮会按「无会话」处理（完整历史折叠），不产生副作用。
+    store.set(uid, storeKey, { conversationId, projectId, at: Date.now() });
   }
   return { runId, conversationId, projectId, prepared };
 }

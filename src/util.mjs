@@ -276,6 +276,201 @@ export function lastUserMessage(messages) {
   return null;
 }
 
+// ── 超长上下文压缩（首轮完整历史超过单轮上限时自动压缩，而不是报错） ──
+
+/** 按 Unicode 码点计字符数（与上游对中文的计数方式一致）。 */
+export function charCount(text) {
+  return Array.from(String(text ?? "")).length;
+}
+
+/** 保留开头与结尾、中间省略，结果严格不超过 budget 个字符。 */
+export function clipMiddle(text, budget) {
+  const raw = String(text ?? "");
+  const chars = Array.from(raw);
+  const limit = Math.max(0, Math.floor(budget));
+  if (chars.length <= limit) return raw;
+  if (limit <= 24) return chars.slice(0, limit).join("");
+  let keep = limit - 40;
+  let omitted = chars.length - keep;
+  const marker = `\n…[中间省略 ${omitted} 字符]…\n`;
+  keep = limit - charCount(marker);
+  if (keep <= 0) return chars.slice(0, limit).join("");
+  const head = Math.ceil(keep * 0.65);
+  const tail = Math.max(keep - head, 0);
+  omitted = chars.length - head - tail;
+  const out =
+    chars.slice(0, head).join("") +
+    `\n…[中间省略 ${omitted} 字符]…\n` +
+    (tail > 0 ? chars.slice(chars.length - tail).join("") : "");
+  const outChars = Array.from(out);
+  return outChars.length <= limit ? out : chars.slice(0, limit).join("");
+}
+
+const ROLE_LABEL = {
+  system: "系统指令",
+  developer: "系统指令",
+  assistant: "助手",
+  tool: "工具结果",
+  user: "用户",
+};
+
+function roleLabel(role) {
+  return ROLE_LABEL[role] || "用户";
+}
+
+function historyEntryText(entry, budget) {
+  return clipMiddle(entry.text, budget);
+}
+
+/** 从最近往前挑选历史消息，返回 { text, kept, omitted }。 */
+function pickHistory(entries, budget) {
+  if (!entries.length || budget < 48) {
+    return { text: "", kept: 0, omitted: entries.length };
+  }
+  const picked = [];
+  let left = budget;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    const prefix = `[${roleLabel(entry.role)}]\n`;
+    const sep = picked.length ? 2 : 0;
+    const fullCost = charCount(prefix) + charCount(entry.text) + sep;
+    if (fullCost <= left) {
+      picked.push(`${prefix}${entry.text}`);
+      left -= fullCost;
+      continue;
+    }
+    // 放不下整条：若剩余空间够，把当前这条截断后放进去（保留最近的一段），更早的全部省略
+    const avail = left - sep - charCount(prefix);
+    if (avail >= 40) {
+      picked.push(`${prefix}${historyEntryText(entry, avail)}`);
+    }
+    break;
+  }
+  picked.reverse();
+  return { text: picked.join("\n\n"), kept: picked.length, omitted: entries.length - picked.length };
+}
+
+/**
+ * 把 messages 折叠成一条给 Agent 的文本；超过 maxChars 时自动压缩：
+ * - 最新用户消息优先完整保留，过长时保留开头与结尾；
+ * - 系统指令截断到配额；
+ * - 历史消息从最近往前保留，更早的省略；
+ * - 开头附一段压缩说明，总长度严格不超过 maxChars。
+ * 返回 { message, compacted, originalChars }。
+ */
+export function compactMessages(messages, maxChars = 100_000) {
+  const list = (Array.isArray(messages) ? messages : [])
+    .map((m) => ({ role: String(m?.role ?? "user"), text: extractText(m).trim() }))
+    .filter((m) => m.text.length > 0);
+  const full = flattenMessages(messages);
+  const totalChars = charCount(full);
+  const limit = Math.max(Math.floor(Number(maxChars) || 0), 500);
+  if (totalChars <= limit) {
+    return { message: full, compacted: false, originalChars: totalChars };
+  }
+
+  let lastUserIdx = -1;
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i].role === "user") {
+      lastUserIdx = i;
+      break;
+    }
+  }
+  const sysTexts = [];
+  const history = [];
+  let lastUserText = "";
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    if (item.role === "system" || item.role === "developer") sysTexts.push(item.text);
+    else if (i === lastUserIdx) lastUserText = item.text;
+    else history.push(item);
+  }
+  const sysText = sysTexts.join("\n\n");
+  const sLen = charCount(sysText);
+  const uLen = charCount(lastUserText);
+  const hLen = history.reduce(
+    (sum, item, i) => sum + charCount(roleLabel(item.role)) + 3 + charCount(item.text) + (i ? 2 : 0),
+    0,
+  );
+
+  const noteReserve = 260;
+  const bodyBudget = Math.max(limit - noteReserve, 200);
+  const onlyUser = !sysText && !history.length;
+
+  let sysAlloc = 0;
+  let histAlloc = 0;
+  let userAlloc = 0;
+  if (onlyUser) {
+    userAlloc = bodyBudget;
+  } else {
+    const sysCap = Math.floor(bodyBudget * (history.length ? 0.18 : 0.3));
+    const histCap = Math.floor(bodyBudget * 0.25);
+    const sysWanted = Math.min(sLen, sysCap);
+    const histWanted = Math.min(hLen, histCap);
+    userAlloc = Math.min(uLen, Math.max(bodyBudget - sysWanted - histWanted, 0));
+    let spare = bodyBudget - userAlloc - sysWanted - histWanted;
+    histAlloc = Math.min(hLen, histWanted + Math.floor(spare * 0.6));
+    spare = bodyBudget - userAlloc - histAlloc - sysWanted;
+    sysAlloc = Math.min(sLen, sysWanted + Math.max(spare, 0));
+  }
+
+  const hist = pickHistory(history, histAlloc);
+  const parts = [];
+  if (sysText && sysAlloc > 0) {
+    const truncated = sysAlloc < sLen;
+    parts.push(`[${truncated ? "系统指令（已截断）" : "系统指令"}]\n${clipMiddle(sysText, sysAlloc)}`);
+  }
+  if (hist.text) parts.push(hist.text);
+  if (lastUserText) {
+    parts.push(`[用户]\n${clipMiddle(lastUserText, userAlloc)}`);
+  }
+
+  const notes = [`原始上下文共 ${totalChars} 字符，超过 Meoo Agent 单轮 ${limit} 字符上限，已自动压缩`];
+  if (sysText) notes.push(sysAlloc < sLen ? `系统指令截断保留 ${sysAlloc} 字符` : "系统指令已保留");
+  if (lastUserText) notes.push(uLen > userAlloc ? "最新用户消息保留开头与结尾" : "最新用户消息已完整保留");
+  if (history.length) {
+    notes.push(
+      hist.omitted > 0
+        ? `保留最近 ${hist.kept} 条历史、省略更早的 ${hist.omitted} 条`
+        : `保留全部 ${hist.kept} 条历史`,
+    );
+  }
+  let note = `[上下文压缩说明] ${notes.join("；")}。请优先依据最新用户消息和保留的上下文回答。\n\n`;
+  if (charCount(note) > noteReserve) note = "[上下文压缩说明] 原始上下文过长，已自动压缩。\n\n";
+
+  let message = note + parts.join("\n\n");
+  // 兜底：极端的数字位数/分隔符导致超限时，从系统指令与历史部分再削，尽量不动最新用户消息
+  if (charCount(message) > limit) {
+    message = clipMiddle(message, limit);
+  }
+  return { message, compacted: true, originalChars: totalChars };
+}
+
+/** 无 sessionID 时的会话指纹：system 前部 + 第一条 user 前部（多轮对话前缀稳定）。 */
+export function conversationFingerprint(messages) {
+  const list = Array.isArray(messages) ? messages : [];
+  const firstUser = list.find((m) => m?.role === "user");
+  if (!firstUser) return "";
+  const sys = list.find((m) => m?.role === "system" || m?.role === "developer");
+  const basis = `${extractText(sys).trim().slice(0, 200)}\u0001${extractText(firstUser).trim().slice(0, 400)}`;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < basis.length; i++) {
+    const code = basis.charCodeAt(i);
+    h1 = Math.imul(h1 ^ code, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ code, 0x85ebca6b) >>> 0;
+  }
+  h2 = (h2 ^ (h1 >>> 13)) >>> 0;
+  return `fp:${h1.toString(36)}${h2.toString(36)}`;
+}
+
+/** 是否已经包含多轮对话（assistant / tool 消息），只有多轮时才按指纹续接。 */
+export function hasConversationHistory(messages) {
+  return (Array.isArray(messages) ? messages : []).some(
+    (m) => m?.role === "assistant" || m?.role === "tool",
+  );
+}
+
 /** 收集最后一条用户消息里的公网图片（最多 10 张）。 */
 export function collectImages(message) {
   const out = [];

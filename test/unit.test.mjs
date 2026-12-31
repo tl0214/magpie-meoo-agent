@@ -13,6 +13,11 @@ import {
   collectImages,
   autoAnswers,
   headerOf,
+  charCount,
+  clipMiddle,
+  compactMessages,
+  conversationFingerprint,
+  hasConversationHistory,
 } from "../src/util.mjs";
 import { prepareChatRequest, ConversationStore } from "../src/agent.mjs";
 import {
@@ -136,10 +141,25 @@ test("prepareChatRequest：模型前缀、档位、续接折叠与大小上限",
     () => prepareChatRequest({}, "auto", false),
     (e) => e instanceof MeooError && e.status === 400,
   );
-  assert.throws(
-    () => prepareChatRequest({ messages: [{ role: "user", content: "字".repeat(100_001) }] }, "auto", false),
-    /100000/,
+  // 超长消息不再报错：自动压缩到上限内，并保留开头与结尾
+  const huge = "开头-mark-" + "字".repeat(150_000) + "-结尾-tail";
+  const compacted = prepareChatRequest({ messages: [{ role: "user", content: huge }] }, "auto", false);
+  assert.equal(compacted.compacted, true);
+  assert.ok(charCount(compacted.message) <= 100_000);
+  assert.match(compacted.message, /上下文压缩说明/);
+  assert.match(compacted.message, /开头-mark-/);
+  assert.match(compacted.message, /-结尾-tail/);
+
+  // 续接会话时只截短本轮消息，不再带上历史
+  const continuedHuge = prepareChatRequest(
+    { messages: [{ role: "user", content: "之前的问题" }, { role: "assistant", content: "回答" }, { role: "user", content: huge }] },
+    "auto",
+    true,
   );
+  assert.ok(charCount(continuedHuge.message) <= 100_000);
+  assert.doesNotMatch(continuedHuge.message, /之前的问题/);
+  assert.match(continuedHuge.message, /开头-mark-/);
+  assert.match(continuedHuge.message, /-结尾-tail/);
 
   const imageOnly = prepareChatRequest(
     { messages: [{ role: "user", content: [{ type: "text", text: "" }, { type: "image_url", image_url: { url: "https://example.com/p.png" } }] }] },
@@ -395,4 +415,57 @@ test("parseRequestBody / headerOf / errorToResponse", async () => {
   const unknown = errorToResponse(new Error("boom"));
   assert.equal(unknown.status, 502);
   assert.match((await unknown.json()).error.message, /boom/);
+});
+
+test("compactMessages：超长多轮上下文自动压缩（最新用户优先、最近历史、严格限长）", () => {
+  assert.equal(charCount("你好😀"), 3);
+  assert.equal(clipMiddle("abcdefghij", 8).length <= 8, true);
+  assert.match(clipMiddle("aaaa" + "中".repeat(50) + "zzzz", 40), /中间省略/);
+
+  const system = "系统规则头部-" + "S".repeat(30_000) + "-系统规则尾部";
+  const history = [];
+  for (let i = 0; i < 60; i++) {
+    history.push({
+      role: i % 2 === 0 ? "user" : "assistant",
+      content: `历史第${i}轮-${"H".repeat(8_000)}`,
+    });
+  }
+  const latest = "最新问题开头-" + "L".repeat(500_000) + "-最新问题结尾";
+  const messages = [{ role: "system", content: system }, ...history, { role: "user", content: latest }];
+  const out = compactMessages(messages, 100_000);
+  const n = charCount(out.message);
+  assert.equal(out.compacted, true);
+  assert.equal(out.originalChars, charCount(flattenMessages(messages)));
+  assert.ok(n <= 100_000, `压缩后 ${n} 字符`);
+  assert.ok(n > 50_000, "应尽量利用预算");
+  assert.match(out.message, /上下文压缩说明/);
+  assert.match(out.message, /系统规则头部-/);
+  assert.match(out.message, /最新问题开头-/);
+  assert.match(out.message, /最新问题结尾/);
+  assert.match(out.message, /历史第5\d轮/);
+  assert.doesNotMatch(out.message, /历史第0轮/);
+  assert.match(out.message, /省略更早的/);
+
+  // 没超限时原样返回
+  const small = compactMessages([{ role: "user", content: "你好" }], 100_000);
+  assert.equal(small.compacted, false);
+  assert.equal(small.message, "你好");
+});
+
+test("conversationFingerprint / hasConversationHistory：无会话头时按前缀指纹续接", () => {
+  const sys = { role: "system", content: "你是编程助手" };
+  const u1 = { role: "user", content: "帮我写一个登录页面" };
+  const a1 = { role: "assistant", content: "好的" };
+  const u2 = { role: "user", content: "再加验证码" };
+  const first = [sys, u1];
+  const second = [sys, u1, a1, u2];
+  assert.match(conversationFingerprint(first), /^fp:/);
+  assert.equal(conversationFingerprint(first), conversationFingerprint(second));
+  assert.equal(hasConversationHistory(first), false);
+  assert.equal(hasConversationHistory(second), true);
+  assert.notEqual(
+    conversationFingerprint([{ role: "user", content: "另一个问题" }]),
+    conversationFingerprint([u1]),
+  );
+  assert.equal(conversationFingerprint([]), "");
 });
